@@ -28,8 +28,13 @@ PORTA = int(os.environ.get("CORTADOR_PORTA", "8765"))
 MODELO = os.environ.get("CORTADOR_MODELO", "small")    # tiny / base / small / medium / large-v3
 IDIOMA = os.environ.get("CORTADOR_IDIOMA", "pt")
 TOKEN = os.environ.get("CORTADOR_TOKEN", "")
-# origens que podem chamar este servidor; "*" libera todas (o token continua valendo)
-ORIGENS = [o.strip() for o in os.environ.get("CORTADOR_ORIGENS", "*").split(",") if o.strip()]
+# Origens (outros sites) que podem chamar este servidor. Padrão: nenhuma — só a própria página.
+# Ex.: CORTADOR_ORIGENS=https://seu-site.vercel.app   ("*" exige CORTADOR_TOKEN)
+ORIGENS = [o.strip() for o in os.environ.get("CORTADOR_ORIGENS", "").split(",") if o.strip()]
+# Pasta de onde arquivos locais podem ser lidos (vazio = só links http/https)
+ENTRADA = os.environ.get("CORTADOR_ENTRADA", "")
+MAX_CORPO = 64 * 1024
+MAX_TRABALHOS = 200
 PASTA = RAIZ / "trabalhos"
 WEB = RAIZ.parent   # index.html e favicon.svg ficam na raiz do repositório
 ESTATICOS = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -58,12 +63,13 @@ def processar(jid, fonte, duracao, qtd):
 
     try:
         # 1. vídeo
-        if re.match(r"https?://", fonte):
+        if re.match(r"https?://", fonte, re.I):
             faixa(0, 15, "Baixando vídeo")(0)
             video, titulo = c.baixar(fonte, pasta, faixa(0, 15, "Baixando vídeo"))
         else:
-            video, titulo = Path(fonte), Path(fonte).stem
-            if not video.exists():
+            video = Path(fonte).resolve()
+            titulo = video.stem
+            if not video.is_file():
                 raise FileNotFoundError("Arquivo não encontrado.")
         atualizar(jid, titulo=titulo)
 
@@ -115,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def end_headers(self):
         origem = self.headers.get("Origin")
-        if origem and ("*" in ORIGENS or origem in ORIGENS):
+        if origem and (("*" in ORIGENS and TOKEN) or origem in ORIGENS):
             self.send_header("Access-Control-Allow-Origin", origem)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Token, Range")
@@ -180,9 +186,15 @@ class Handler(BaseHTTPRequestHandler):
         tam = arq.stat().st_size
         ini, fim = 0, tam - 1
         intervalo = self.headers.get("Range")
-        if intervalo and (m := re.match(r"bytes=(\d*)-(\d*)", intervalo)):   # p/ o player do navegador
+        if intervalo and (m := re.match(r"bytes=(\d*)-(\d*)$", intervalo)):   # p/ o player do navegador
             ini = int(m.group(1) or 0)
-            fim = int(m.group(2)) if m.group(2) else tam - 1
+            fim = min(int(m.group(2)), tam - 1) if m.group(2) else tam - 1
+            if ini > fim or ini >= tam:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{tam}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {ini}-{fim}/{tam}")
         else:
@@ -212,8 +224,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         if not self._autorizado(u.query):
             return self._json({"erro": "Token inválido ou ausente."}, 401)
+        # Exigir JSON obriga o navegador a fazer "preflight" CORS: um site qualquer
+        # aberto no seu navegador não consegue disparar trabalhos aqui.
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self._json({"erro": "Envie application/json."}, 415)
         try:
-            corpo = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            tamanho = int(self.headers.get("Content-Length", 0))
+            if tamanho > MAX_CORPO:
+                return self._json({"erro": "Pedido grande demais."}, 413)
+            corpo = json.loads(self.rfile.read(tamanho))
             fonte = str(corpo.get("url", "")).strip()
             duracao = int(corpo.get("duracao", 60))
             qtd = max(1, min(int(corpo.get("qtd", 3)), 10))
@@ -223,6 +242,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"erro": "Cole o link do vídeo."}, 400)
         if duracao not in DURACOES:
             return self._json({"erro": "Duração deve ser 60 ou 90."}, 400)
+        if not re.match(r"https?://", fonte, re.I):
+            # arquivo local: só dentro de CORTADOR_ENTRADA (evita ler qualquer arquivo do PC)
+            if not ENTRADA:
+                return self._json({"erro": "Envie um link http(s). Para arquivos locais, defina CORTADOR_ENTRADA."}, 400)
+            base = Path(ENTRADA).resolve()
+            alvo = Path(fonte).resolve()
+            if base != alvo and base not in alvo.parents:
+                return self._json({"erro": "Arquivo fora da pasta permitida."}, 403)
+        with TRAVA:
+            if len(TRABALHOS) >= MAX_TRABALHOS:
+                for velho in [k for k, t in TRABALHOS.items() if t.get("fim")][: MAX_TRABALHOS // 2]:
+                    TRABALHOS.pop(velho, None)
 
         jid = uuid.uuid4().hex[:12]
         with TRAVA:
@@ -235,7 +266,7 @@ def main():
     PASTA.mkdir(exist_ok=True)
     c.checar_ffmpeg()
     if HOST not in ("127.0.0.1", "localhost") and not TOKEN:
-        print("AVISO: servidor exposto sem CORTADOR_TOKEN — qualquer um poderá usar sua máquina.")
+        raise SystemExit("ERRO: para expor o servidor na rede defina CORTADOR_TOKEN (senha longa).")
     srv = ThreadingHTTPServer((HOST, PORTA), Handler)
     url = f"http://localhost:{PORTA}"
     print(f"Cortador 9:16 rodando em {url}  (Ctrl+C para sair)")

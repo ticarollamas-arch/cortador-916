@@ -4,7 +4,8 @@
 //
 // Variáveis de ambiente (Vercel → Settings → Environment Variables):
 //   OPENAI_API_KEY   chave da OpenAI
-//   CODIGO_ACESSO    código que você inventa; o site precisa enviá-lo
+// Só clientes com assinatura ativa (kit comercial, ver api/_kit) podem transcrever.
+import { requireActive, rateLimit } from './_kit/core.js';
 
 const LIMITE_BYTES = 4 * 1024 * 1024; // a Vercel aceita no máximo 4,5 MB por pedido
 
@@ -13,14 +14,6 @@ const json = (obj, status = 200) =>
     status,
     headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
   });
-
-function iguais(a, b) {
-  // comparação em tempo constante para não vazar o código por tempo de resposta
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let r = 0;
-  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return r === 0;
-}
 
 // O Whisper devolve as palavras sem pontuação; os segmentos têm. Junta as duas coisas
 // para o site saber onde termina cada frase.
@@ -40,12 +33,14 @@ export function juntarPontuacao(palavras = [], segmentos = []) {
 
 export async function POST(request) {
   const chave = process.env.OPENAI_API_KEY;
-  const codigo = process.env.CODIGO_ACESSO;
-  if (!chave || !codigo) {
-    return json({ erro: 'Servidor sem configuração: defina OPENAI_API_KEY e CODIGO_ACESSO na Vercel.' }, 500);
-  }
-  if (!iguais(request.headers.get('x-codigo') || '', codigo)) {
-    return json({ erro: 'Código de acesso inválido.' }, 401);
+  if (!chave) return json({ erro: 'Servidor sem configuração: defina OPENAI_API_KEY na Vercel.' }, 500);
+  // O kit trabalha com req no estilo Node; aqui adaptamos só os cabeçalhos necessários.
+  const req = { headers: { cookie: request.headers.get('cookie') || '', 'x-forwarded-for': request.headers.get('x-forwarded-for') || '' } };
+  try {
+    await requireActive(req);
+    await rateLimit(req, 'transcrever', 240, 60 * 60); // ~4 h de áudio por hora por IP
+  } catch (e) {
+    return json({ erro: e.message || 'Acesso negado.' }, e.status || 401);
   }
 
   const audio = await request.arrayBuffer();
@@ -55,7 +50,7 @@ export async function POST(request) {
   const form = new FormData();
   form.append('file', new Blob([audio], { type: 'audio/wav' }), 'trecho.wav');
   form.append('model', 'whisper-1');
-  form.append('language', (request.headers.get('x-idioma') || 'pt').slice(0, 5));
+  form.append('language', /^[a-z]{2}$/.test(request.headers.get('x-idioma') || '') ? request.headers.get('x-idioma') : 'pt');
   form.append('response_format', 'verbose_json');
   form.append('timestamp_granularities[]', 'word');
   form.append('timestamp_granularities[]', 'segment');
@@ -81,6 +76,6 @@ export async function POST(request) {
 }
 
 export function GET() {
-  const pronto = !!(process.env.OPENAI_API_KEY && process.env.CODIGO_ACESSO);
-  return json({ ok: pronto, motivo: pronto ? null : 'defina OPENAI_API_KEY e CODIGO_ACESSO na Vercel' });
+  const pronto = !!process.env.OPENAI_API_KEY;
+  return json({ ok: pronto, motivo: pronto ? null : 'defina OPENAI_API_KEY na Vercel' });
 }

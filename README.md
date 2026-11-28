@@ -48,7 +48,6 @@ Por que não aceita link do YouTube: o navegador não pode baixar vídeos do You
 | Variável | Valor |
 |---|---|
 | `OPENAI_API_KEY` | chave criada em platform.openai.com/api-keys |
-| `CODIGO_ACESSO` | um código que você inventa; digite o mesmo no site |
 
 3. Faça **Redeploy** para as variáveis valerem. Confira em `/api/transcrever`: deve responder `{"ok":true}`.
 
@@ -63,6 +62,47 @@ cd servidor
 ./iniciar.sh                                              # Windows: iniciar.bat
 python cortador.py "https://youtu.be/XXXX" --auto 3 --max 60
 ```
+
+Segurança do modo servidor: por padrão só a própria página fala com ele. Para liberar outro site use `CORTADOR_ORIGENS=https://seu-site.vercel.app`; para expor na rede é obrigatório `CORTADOR_TOKEN`. Arquivos locais só são lidos de dentro de `CORTADOR_ENTRADA`.
+
+## Produto pronto para vender
+
+O app já vem com área de clientes, painel administrativo e integração com **Kiwify** e **Hotmart**:
+
+| Página | O que faz |
+|---|---|
+| `/precos` | Planos e preços (editáveis no admin), com botões de checkout Kiwify/Hotmart |
+| `/obrigado` | Página pós-pagamento com os próximos passos (configure como página de obrigado do produto) |
+| `/entrar` | Login do cliente e **primeiro acesso**: e-mail da compra + código do pedido + senha |
+| `/admin` | Clientes, liberar/revogar acesso, planos e preços, URLs dos webhooks e eventos |
+
+**Como o acesso é liberado:** a Kiwify/Hotmart chama `/api/webhook`, o sistema confere a assinatura e libera o e-mail do comprador. O cliente cria a senha em `/entrar` usando o código do pedido (isso impede que outra pessoa "pegue" a conta só sabendo o e-mail). Reembolso, chargeback ou cancelamento bloqueiam o acesso automaticamente; planos mensais/anuais expiram sozinhos se não houver renovação.
+
+### Configuração na Vercel
+
+1. **Storage → Upstash Redis** (grátis): cria `KV_REST_API_URL` e `KV_REST_API_TOKEN`.
+2. Em **Settings → Environment Variables**:
+
+| Variável | Para que serve |
+|---|---|
+| `SESSION_SECRET` | Assina as sessões. Gere com `openssl rand -base64 48` |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Login do painel `/admin` (senha com 12+ caracteres) |
+| `KIWIFY_TOKEN` | Token do webhook da Kiwify |
+| `HOTMART_HOTTOK` | Hottok da Hotmart (Ferramentas → Webhook) |
+| `KIT_NAMESPACE` | Prefixo no banco (padrão `cortador916`), permite usar um banco para vários produtos |
+
+3. Entre em `/admin`, cadastre os planos com os links de checkout e copie as URLs dos webhooks da aba **Kiwify / Hotmart**.
+
+### Segurança
+
+- Senhas com **scrypt**; sessão em cookie `HttpOnly`, `Secure`, `SameSite=Lax`, assinado com HMAC e revalidado no banco a cada requisição.
+- Ações que mudam dados exigem JSON + cabeçalho próprio (proteção contra CSRF).
+- Limite de tentativas por IP e por conta no login e no primeiro acesso.
+- Webhooks com verificação de assinatura (HMAC-SHA1 na Kiwify, Hottok na Hotmart), comparação em tempo constante e proteção contra reenvio duplicado.
+- As rotas pagas da API exigem assinatura ativa no servidor — esconder a tela não basta para burlar.
+- Cabeçalhos de segurança (CSP, HSTS, `X-Frame-Options`, `nosniff`) em `vercel.json`.
+
+Testes do kit: `npm test` (roda sem internet, com banco em memória).
 
 ## Limitações
 

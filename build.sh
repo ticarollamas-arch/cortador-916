@@ -13,5 +13,8 @@ fi
 echo "pagina em: $D"
 rm -rf public
 mkdir -p public
-cp "$D/index.html" "$D/favicon.svg" "$D/mp4fix.js" public/
+cp "$D/index.html" "$D/favicon.svg" "$D/mp4fix.js" "$D/kit-config.js" public/
+# kit comercial: páginas de planos, login, obrigado e admin
+cp "$D/precos.html" "$D/entrar.html" "$D/obrigado.html" "$D/admin.html" public/
+cp -r "$D/kit" public/kit
 echo "ok: public/ pronto"
